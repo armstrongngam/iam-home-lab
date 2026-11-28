@@ -93,3 +93,11 @@ Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Nt
 
 **What changed with the baseline:** UAC now prompts admins for credentials on the secure desktop (ConsentPromptBehaviorAdmin = 2).
 **Lessons:** keep Authenticated Users with Read when filtering (MS16-072). Group changes need a new Kerberos ticket (reboot or klist purge). GPO permission changes must replicate to the DC the client uses (CLIENT01 used DC02).
+### 2026-11-28 - WMI filtering + GPO backup/restore drill
+- Fixed 8524 (DC02 -> DC01) after cold start: DC01 tried inbound replication before DC02 (its preferred DNS) was up. `repadmin /syncall DC01 /Ade` (pull; `/P` = push).
+- WMI filter "Windows 11 only": `Version LIKE "10.0.2%" AND ProductType = "1"`. Tested the query on CLIENT01 (match) and DC01 (no match) before attaching.
+  - Server 2025 and Win11 share version 10.0.26xxx, so ProductType is required. Use LIKE, not an exact build (CLIENT01 is already 10.0.26300).
+- Backup-GPO -All -> deleted TEST - Logon Banner -> restored via GPMC Manage Backups.
+  - Restored: same GUID, settings, permissions/security filtering. **Not restored: the OU link** (gPLink is stored on the OU).
+  - Relinked with New-GPLink. Added Export-GPOLinks.ps1 (includes domain root) to keep a link inventory with every backup.
+- Intune mapping: WMI filter -> assignment filters; security filtering -> include/exclude groups; pilot OU -> deployment rings.
