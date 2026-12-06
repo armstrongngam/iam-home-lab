@@ -1,6 +1,6 @@
 # Phase 1B: Active Directory engineering deep dive
 
-> Status: In progress — Step 1 done (DC02, two-way replication, FSMO transfer, site subnet, DNS). Next: DNS deep dive, Group Policy.
+> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing. Next: Kerberos/NTLM, AD Recycle Bin, PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
 
 Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Ntlm | RecycleBin | Backup`
 
@@ -17,8 +17,7 @@ Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Nt
 
 ## Findings and fixes
 | Area | What I found | What I changed | Evidence |
-|---|---|---|---|
-| | | | |
+| LDAP signing | Server 2025 DC enforced signing by default (hidden "Enforcement" policy), not visible in the old setting | GPO "DC - LDAP Hardening" on Domain Controllers OU: signing Enforcement = Enabled, channel binding = When Supported | Test-LdapBind.ps1: unsigned FAILED, signed SUCCESS; registry 0x1 / 0x1 |
 
 ## Runbooks
 - [ ] Authoritative restore
@@ -101,3 +100,31 @@ Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Nt
   - Restored: same GUID, settings, permissions/security filtering. **Not restored: the OU link** (gPLink is stored on the OU).
   - Relinked with New-GPLink. Added Export-GPOLinks.ps1 (includes domain root) to keep a link inventory with every backup.
 - Intune mapping: WMI filter -> assignment filters; security filtering -> include/exclude groups; pilot OU -> deployment rings.
+
+
+## 2026-12-05 — Phase 1B: LDAP signing and channel binding
+
+**Goal:** Block unsigned LDAP binds (NTLM relay / tampering protection) and make the setting an explicit, auditable policy.
+
+**What I found**
+- DC01 (Windows Server 2025): `LDAPServerIntegrity = 1` (signing "optional"), but an unsigned simple bind from CLIENT01 still failed with
+  *"Strong authentication is required for this operation."*
+- Reason: Server 2025 adds **"Domain controller: LDAP server signing requirements Enforcement"**. When Not Configured, it behaves as **Require signing**, overriding the older setting.
+- `LDAPServerEnforceIntegrity` and `LdapEnforceChannelBinding` were not set (DC01 was running on built-in defaults).
+
+**What I did**
+1. Wrote `scripts/Test-LdapBind.ps1`: tests an unsigned simple bind and a signed/sealed Negotiate bind, and reports SUCCESS/FAILED honestly (try/catch).
+2. Created GPO **DC - LDAP Hardening**, linked to the **Domain Controllers** OU:
+   - LDAP server signing requirements Enforcement = **Enabled**
+   - LDAP server channel binding token requirements = **When Supported**
+3. Verified on DC01 after `gpupdate /force`: both registry values = `0x1`.
+4. Re-ran the test from CLIENT01: unsigned = FAILED, signed = SUCCESS.
+
+**Production rollout plan (2019/2022 DCs, where signing isn't enforced by default)**
+Enable LDAP interface logging (`16 LDAP Interface Events` = 2) on every DC → collect **event 2889** to find each client IP and account doing unsigned binds (event 2887 = daily count) → fix those apps → enforce by GPO, with a rollback plan.
+
+**Lessons**
+- A test that prints "OK" after a failure is worse than no test: wrap checks in try/catch.
+- Run DC registry checks on the DC: the NTDS key doesn't exist on a client (always run `hostname` first).
+- Channel binding only applies to LDAPS (636); it gets a real test once the DCs have certificates (PKI work).
+- Lab note: DC02 wouldn't start (0x800705AA, not enough host RAM). It will pick up the GPO at next boot.
