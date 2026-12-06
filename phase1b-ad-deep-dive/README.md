@@ -1,6 +1,6 @@
 # Phase 1B: Active Directory engineering deep dive
 
-> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing, AD Recycle Bin. Next: Kerberos/NTLM, PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
+> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing, AD Recycle Bin, Kerberos/NTLM. Next: PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
 
 Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Ntlm | RecycleBin | Backup`
 
@@ -165,3 +165,19 @@ Live → **Deleted** (Recycle Bin restores everything, default 180 days) → **R
 **Interview answer: "A VP's account was deleted by mistake"**
 Confirm in Deleted Objects → `Restore-ADObject` → verify group memberships → make sure Entra ID / Okta sync re-links the **same** identity (not a new one) → root cause: help desk delete rights and "Protect from accidental deletion" on high-value accounts.
 Without Recycle Bin: a reanimated tombstone keeps its SID but loses its groups. A recreated account gets a **new SID** and loses access to everything.
+
+### Part 3: Kerberos vs NTLM: catching the fallback
+- `klist purge` → `dir \\dc01.corp.armstrongiam.com\SYSVOL` → `klist` showed a **TGT** (`krbtgt/CORP.ARMSTRONGIAM.COM`) and a **service ticket** (`cifs/dc01.corp.armstrongiam.com`), AES-256.
+- Same share by IP (`\\10.10.10.10\SYSVOL`) → no ticket, and access **failed**: SYSVOL/NETLOGON are **hardened UNC paths** (MS15-011) requiring mutual authentication, which only Kerberos provides.
+- `net use \\10.10.10.10\IPC$` (not hardened) → connected over **NTLM**.
+- DC01 Security log, event **4624** filtered by CLIENT01's IP: Kerberos for name-based access, **NTLM** for the two IP-based connections. The NTLM logons appeared on **DC01** (the target), not DC02.
+
+**Why IP → NTLM:** Kerberos tickets are issued per service name (SPN). An IP address has no SPN, so the KDC can't issue a ticket and Windows falls back to NTLM.
+
+**NTLM inventory (step 1 of any NTLM reduction project):**
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624} -MaxEvents 200 |
+  Where-Object { $_.Properties[10].Value -eq 'NTLM' } |
+  Select-Object TimeCreated, @{n='User';e={$_.Properties[5].Value}}, @{n='SourceIP';e={$_.Properties[18].Value}}
+```
+Run on every DC → group by user and source IP → fix (use names, register SPNs, update apps) → "Restrict NTLM: Audit" → only then restrict.
