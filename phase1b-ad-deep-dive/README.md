@@ -1,6 +1,6 @@
 # Phase 1B: Active Directory engineering deep dive
 
-> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing. Next: Kerberos/NTLM, AD Recycle Bin, PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
+> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing, AD Recycle Bin. Next: Kerberos/NTLM, PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
 
 Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Ntlm | RecycleBin | Backup`
 
@@ -18,6 +18,9 @@ Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Nt
 ## Findings and fixes
 | Area | What I found | What I changed | Evidence |
 | LDAP signing | Server 2025 DC enforced signing by default (hidden "Enforcement" policy), not visible in the old setting | GPO "DC - LDAP Hardening" on Domain Controllers OU: signing Enforcement = Enabled, channel binding = When Supported | Test-LdapBind.ps1: unsigned FAILED, signed SUCCESS; registry 0x1 / 0x1 |
+
+| Replication after DC outage | Clock skew (5), stale 1256, then 0x80090322 on DC02 | NTP resync on PDC; stopped KDC on DC02 to force ticket from DC01; waited for DFSR to deliver GPO to SYSVOL | `replsummary` clean; DC02 `LDAPServerEnforceIntegrity` = 0x1 |
+| AD Recycle Bin | Disabled on a new 2025 forest | Enabled forest-wide | Deleted + restored `test.recycle`; attributes and group membership intact |
 
 ## Runbooks
 - [ ] Authoritative restore
@@ -128,3 +131,37 @@ Enable LDAP interface logging (`16 LDAP Interface Events` = 2) on every DC → c
 - Run DC registry checks on the DC: the NTDS key doesn't exist on a client (always run `hostname` first).
 - Channel binding only applies to LDAPS (636); it gets a real test once the DCs have certificates (PKI work).
 - Lab note: DC02 wouldn't start (0x800705AA, not enough host RAM). It will pick up the GPO at next boot.
+
+
+## 2026-12-06 — Recovering replication after a week offline + AD Recycle Bin
+
+### Part 1: Replication recovery (three errors in a row)
+**Situation:** DC02 had been powered off ~8 days. DC01 was left running overnight while the laptop slept, so its VM was frozen.
+
+| # | Symptom | Root cause | Fix |
+|---|---|---|---|
+| 1 | `replsummary`: **(5) Access is denied** + **8524**; Start Time showed the previous night | DC01's clock froze ~13 h behind while the host slept (Hyper-V time sync is disabled inside DC01 by design, since it is the PDC) → Kerberos skew > 5 min | `w32tm /resync /rediscover` on DC01 → synced from pool.ntp.org, stratum 3 |
+| 2 | DC02 → DC01 OK, but DC01 → DC02: **1256 remote system not available** | Stale failures from attempts made while clocks disagreed | Pull on DC02: `repadmin /syncall DC02 /Ade` |
+| 3 | That pull failed: **0x80090322 "The target principal name is incorrect"** | DC02 was offline while DC01's machine-account password could have changed → DC02's KDC issued tickets with DC01's **old key** | On DC02: `net stop kdc` → `klist -li 0x3e7 purge` → `repadmin /syncall DC02 /Ade` (ticket now from DC01's KDC) → `net start kdc` |
+| 4 | `gpupdate` on DC02 failed: could not read `gpt.ini` for the new GPO | A GPO has two halves: **GPC** in AD (arrived via AD replication) and **GPT** in SYSVOL (replicated separately by **DFSR**, which hadn't caught up yet) | Waited; the GPO folder appeared in SYSVOL within minutes → `gpupdate` OK |
+
+**Result:** `replsummary` clean, and DC02 applied **DC - LDAP Hardening** (`LDAPServerEnforceIntegrity = 0x1`) with no manual configuration on DC02.
+
+**Lessons**
+- Check the **timestamp** on diagnostic output first. A wrong clock explains a lot of "Access denied".
+- Never let the host sleep with VMs running. Always `Stop-VM`, and confirm the command actually ran (press Enter!).
+- `0x80090322` after a long DC outage → stop the KDC on the lagging DC so it gets tickets from a healthy one.
+- GPO problems on one DC can be AD replication **or** SYSVOL (DFSR) replication. Check both halves.
+
+### Part 2: AD Recycle Bin
+- Forest functional level **Windows2025Forest**; Recycle Bin was **off** by default, even on a new 2025 forest.
+- Enabled (forest-wide, **irreversible**):
+  `Enable-ADOptionalFeature -Identity 'Recycle Bin Feature' -Scope ForestOrConfigurationSet -Target 'corp.armstrongiam.com'`
+- Test: created `test.recycle` (Title, Department, member of `GRP-RecycleBin-Test`) → deleted → found it as `Test Recycle DEL:<GUID>` with `isDeleted = True` and all attributes intact → `Restore-ADObject` → **Title, Department and group membership all came back**.
+
+**Deleted-object lifecycle**
+Live → **Deleted** (Recycle Bin restores everything, default 180 days) → **Recycled** (attributes stripped, Recycle Bin can't help) → garbage-collected (another 180 days). After that, only a **system state backup** can bring it back.
+
+**Interview answer: "A VP's account was deleted by mistake"**
+Confirm in Deleted Objects → `Restore-ADObject` → verify group memberships → make sure Entra ID / Okta sync re-links the **same** identity (not a new one) → root cause: help desk delete rights and "Protect from accidental deletion" on high-value accounts.
+Without Recycle Bin: a reanimated tombstone keeps its SID but loses its groups. A recreated account gets a **new SID** and loses access to everything.
