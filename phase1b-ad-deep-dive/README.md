@@ -1,6 +1,6 @@
 # Phase 1B: Active Directory engineering deep dive
 
-> Status: In progress (trimmed 12/5). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing, AD Recycle Bin, Kerberos/NTLM. Next: PingCastle. Deferred: WEF/auditing, authoritative restore, AD build standard.
+> Status: Core complete (12/6). Done: DC02, replication, FSMO, sites, DNS, time, Group Policy, LDAP signing, AD Recycle Bin, Kerberos/NTLM, PingCastle (50 → 40). Next: Windows LAPS, then Phase 2. Deferred: backup/authoritative restore, WEF/auditing, AD build standard.
 
 Exercises: `..\phase1-ad\05-Invoke-ADDeepDive.ps1 -Exercise Ldap | Kerberos | Ntlm | RecycleBin | Backup`
 
@@ -181,3 +181,25 @@ Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624} -MaxEvents 200 |
   Select-Object TimeCreated, @{n='User';e={$_.Properties[5].Value}}, @{n='SourceIP';e={$_.Properties[18].Value}}
 ```
 Run on every DC → group by user and source IP → fix (use names, register SPNs, update apps) → "Restrict NTLM: Audit" → only then restrict.
+
+## 2026-12-06 (evening) — PingCastle assessment: 50 → 40
+
+**Tool:** Netwrix PingCastle Community Edition (from the official GitHub releases), run from CLIENT01 as a normal domain admin account, not on a DC:
+`.\PingCastle.exe --healthcheck --server corp.armstrongiam.com --level Full`
+
+**Before: Domain Risk 50/100** (overall = the highest of the 4 categories)
+| Category | Score | Main findings |
+|---|---|---|
+| Privileged Accounts | **50** | Admin account without "sensitive and cannot be delegated" (20); built-in Administrator used recently (20) |
+| Anomalies | 40 | No AD backup (15); LAPS not installed (15); audit policy gaps (10) |
+| Stale Objects | 21 | 2 service accounts without AES (10); MachineAccountQuota = 10 (10) |
+| Trusts | 0 | No trusts |
+
+**Fixes applied**
+- `AccountNotDelegated = $true` on all enabled admin accounts, so their Kerberos tickets can't be delegated or stolen from a server trusted for delegation.
+- `ms-DS-MachineAccountQuota = 0`: ordinary users can no longer create computer accounts (used in RBCD / noPac escalation).
+- Process change: log into DCs with a named admin account; the built-in Administrator is break-glass only.
+
+**After: Domain Risk 40/100.** Privileged Accounts dropped; Anomalies is now the top category.
+
+**Next:** Windows LAPS (15 pts), AD system state backup (15 pts), DC audit policy, AES for service accounts.
